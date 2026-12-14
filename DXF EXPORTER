@@ -1,17 +1,21 @@
 Option Explicit On
+
 AddReference "System.Windows.Forms"
 
 ' ============================================================
 ' ONE-CLICK BATCH DXF FLAT PATTERN EXPORTER (Part + Batch Assembly)
 '
-' V0.1.0
+' V0.2.0
 '
-' Exports clean flat-pattern DXFs for laser cutting / fabrication:
+' Exports clean flat-pattern DXFs for laser cutting / etching:
 '   - Auto-detects active Sheet Metal Part (.ipt) or Assembly (.iam)
 '   - Applies AllowedPartPatterns naming masks ('0' = digit, 'X' = letter)
-'   - Ensures Flat Pattern has majority of bends UP before exporting
-'   - Exports via FlatPattern.DataIO.WriteDataToFile with configurable
-'     AutoCAD DXF version and layer/visibility options
+'   - Prioritizes flat pattern face so IV_MARK_SURFACE (marks/etches/text)
+'     is on the top face; otherwise prefers majority BEND DOWN for cleaner
+'     cut edges facing outward after bending
+'   - Routes cut/feature geometry to Layer "0", keeps IV_MARK_SURFACE on its
+'     own layer with RGB (255,255,0), hides bend/tangent/center layers, and
+'     optionally strips bend/center-dot entities from the DXF file
 '   - Saves to a dedicated "DXF Files" subfolder with batch summary
 ' ============================================================
 
@@ -29,19 +33,25 @@ Public Class DxfExportConfig
     Public Shared EnforceNamingConventionInBatch As Boolean = True       ' True = batch mode only processes matching filenames
     Public Shared EnforceNamingConventionOnSinglePart As Boolean = False  ' False = allows running on any open .ipt test part
 
-    ' --- Flat Pattern Rebuild Settings ---
-    Public Shared SavePartAfterFlatPatternRebuild As Boolean = True     ' True = saves .ipt after rebuilding a DOWN/locked flat pattern to UP
+    ' --- Flat Pattern Orientation & Rebuild Settings ---
+    Public Shared MarkSurfaceLayerName As String = "IV_MARK_SURFACE"
+    Public Shared PrioritizeMarkSurfaceTopFace As Boolean = True          ' True = IV_MARK_SURFACE face takes priority over bend direction
+    Public Shared PreferBendDownWhenUnmarked As Boolean = True          ' True = prefers majority BEND DOWN when no mark priority applies
+    Public Shared SavePartAfterFlatPatternRebuild As Boolean = False    ' False = leaves .ipt untouched on disk unless explicitly enabled
 
     ' --- DXF Export Format & Layer Options (DataIO WriteDataToFile) ---
-    ' Adjust AcadVersion (e.g., 2004, 2000, R12) and layer names to match your laser CAM software.
-    ' Example to hide tangent/arc-center lines:
-    '   "FLAT PATTERN DXF?AcadVersion=2004&OuterProfileLayer=IV_OUTER_PROFILE&InteriorProfilesLayer=IV_INTERIOR_PROFILES&BendLayer=IV_BEND&InvisibleLayers=IV_TANGENT;IV_ARC_CENTERS"
     Public Shared DxfFormatString As String = _
         "FLAT PATTERN DXF?AcadVersion=2004" & _
-        "&OuterProfileLayer=IV_OUTER_PROFILE" & _
-        "&InteriorProfilesLayer=IV_INTERIOR_PROFILES" & _
-        "&BendLayer=IV_BEND" & _
-        "&TangentLayer=IV_TANGENT"
+        "&OuterProfileLayer=0" & _
+        "&InteriorProfilesLayer=0" & _
+        "&FeatureProfilesLayer=0" & _
+        "&InvisibleLayers=IV_BEND;IV_BEND_DOWN;IV_TANGENT;IV_ARC_CENTERS;IV_TOOL_CENTER"
+
+    ' --- Post-Export DXF Cleanup (Enforces RGB 255,255,0 & Strips Bend/Center Dots) ---
+    Public Shared ForceMarkLayerRgbYellow As Boolean = True             ' Sets IV_MARK_SURFACE color to RGB 255,255,0 in DXF
+    Public Shared StripUnwantedLayersFromDxf As Boolean = True          ' Removes bend/tangent/center entities even if CAM reads off layers
+    Public Shared LayersToStripFromDxf As String() = { _
+        "IV_BEND", "IV_BEND_DOWN", "IV_TANGENT", "IV_ARC_CENTERS", "IV_TOOL_CENTER", "IV_ROLL", "IV_ROLL_TANGENT"}
 
     ' --- Output & Batch Settings ---
     Public Shared OutputSubfolderName As String = "DXF Files"
@@ -250,7 +260,7 @@ End Sub
 
 
 ' ============================================================
-' CORE DXF EXPORT PIPELINE (BEND-UP CHECK + FLAT PATTERN DXF)
+' CORE DXF EXPORT PIPELINE (MARK/BEND ORIENTATION + DXF + CLEANUP)
 ' ============================================================
 Function ExportSinglePartFlatPatternDxf( _
     PartDoc As Inventor.PartDocument, _
@@ -261,8 +271,8 @@ Function ExportSinglePartFlatPatternDxf( _
 
     Dim StepName As String = "Init"
     Try
-        StepName = "1. OrientFlatPatternMajorityUp"
-        OrientFlatPatternMajorityUp(PartDoc, AllowCloseIfNotVisible)
+        StepName = "1. OrientFlatPatternForLaserExport"
+        OrientFlatPatternForLaserExport(PartDoc, AllowCloseIfNotVisible)
 
         StepName = "2. ValidateFlatPattern"
         Dim SMDef As Inventor.SheetMetalComponentDefinition = CType(PartDoc.ComponentDefinition, Inventor.SheetMetalComponentDefinition)
@@ -284,6 +294,9 @@ Function ExportSinglePartFlatPatternDxf( _
             Try : SMDef.FlatPattern.ExitEdit() : Catch : End Try
         End Try
 
+        StepName = "4. PostProcessDxfFile"
+        PostProcessLaserDxf(DxfPath)
+
         OutDxfPath = DxfPath
         Return True
     Catch ex As Exception
@@ -304,22 +317,14 @@ End Function
 
 
 ' ============================================================
-' BEND-UP FLAT PATTERN ORIENTATION LOGIC
+' FLAT PATTERN ORIENTATION LOGIC
+' Priority 1: IV_MARK_SURFACE on top face of flat pattern
+' Priority 2: Majority BEND DOWN (cleaner laser cut edges)
 ' ============================================================
-Sub OrientFlatPatternMajorityUp(PartDoc As Inventor.PartDocument, AllowCloseIfNotVisible As Boolean)
+Sub OrientFlatPatternForLaserExport(PartDoc As Inventor.PartDocument, AllowCloseIfNotVisible As Boolean)
     Try
         Dim SMDef As Inventor.SheetMetalComponentDefinition = CType(PartDoc.ComponentDefinition, Inventor.SheetMetalComponentDefinition)
-
-        If SMDef.HasFlatPattern Then
-            Dim ExistingUp As Integer = 0
-            Dim ExistingDown As Integer = 0
-            CountFlatPatternBendDirections(SMDef.FlatPattern, ExistingUp, ExistingDown)
-
-            If (ExistingUp + ExistingDown) > 0 AndAlso ExistingUp >= ExistingDown Then
-                Try : SMDef.FlatPattern.ExitEdit() : Catch : End Try
-                Exit Sub
-            End If
-        End If
+        Dim HasMarkLayer As Boolean = PartHasMarkSurface(PartDoc, DxfExportConfig.MarkSurfaceLayerName)
 
         If Not PartDoc.IsModifiable Then
             If Not SMDef.HasFlatPattern Then
@@ -330,12 +335,26 @@ Sub OrientFlatPatternMajorityUp(PartDoc As Inventor.PartDocument, AllowCloseIfNo
 
         Dim PrevActiveDoc As Inventor.Document = ThisApplication.ActiveDocument
         Dim WasOpenVisible As Boolean = (PartDoc.Views.Count > 0)
+        Dim ChangedFlatPattern As Boolean = False
 
         Try
             If Not WasOpenVisible Then
                 ThisApplication.Documents.Open(PartDoc.FullFileName, True)
             ElseIf PrevActiveDoc IsNot PartDoc Then
                 PartDoc.Activate()
+            End If
+
+            ' If no mark priority applies and existing flat pattern already meets bend preference, keep it
+            If Not (DxfExportConfig.PrioritizeMarkSurfaceTopFace AndAlso HasMarkLayer) AndAlso SMDef.HasFlatPattern Then
+                Dim UpCnt As Integer = 0
+                Dim DownCnt As Integer = 0
+                CountFlatPatternBendDirections(SMDef.FlatPattern, UpCnt, DownCnt)
+                If (UpCnt + DownCnt) > 0 AndAlso _
+                   ((DxfExportConfig.PreferBendDownWhenUnmarked AndAlso DownCnt >= UpCnt) OrElse _
+                    (Not DxfExportConfig.PreferBendDownWhenUnmarked AndAlso UpCnt >= DownCnt)) Then
+                    Try : SMDef.FlatPattern.ExitEdit() : Catch : End Try
+                    Exit Sub
+                End If
             End If
 
             Try
@@ -349,43 +368,75 @@ Sub OrientFlatPatternMajorityUp(PartDoc As Inventor.PartDocument, AllowCloseIfNo
                 Try : SMDef.FlatPattern.ExitEdit() : Catch : End Try
                 SMDef.FlatPattern.Delete()
                 PartDoc.Update2(True)
+                ChangedFlatPattern = True
             End If
 
             Dim FaceA As Inventor.Face = Nothing
             Dim FaceB As Inventor.Face = Nothing
             FindOpposingBroadFaces(SMDef, FaceA, FaceB)
 
-            Dim PrimaryCandidate As Inventor.Face = If(FaceB IsNot Nothing, FaceB, FaceA)
-            Dim SecondaryCandidate As Inventor.Face = If(FaceB IsNot Nothing, FaceA, Nothing)
-
-            If PrimaryCandidate IsNot Nothing Then
-                SMDef.Unfold2(PrimaryCandidate)
-                PartDoc.Update2(True)
-                Try : SMDef.FlatPattern.ExitEdit() : Catch : End Try
-
-                Dim NewUp As Integer = 0
-                Dim NewDown As Integer = 0
-                CountFlatPatternBendDirections(SMDef.FlatPattern, NewUp, NewDown)
-
-                If NewDown > NewUp AndAlso SecondaryCandidate IsNot Nothing Then
-                    SMDef.FlatPattern.Delete()
-                    PartDoc.Update2(True)
-                    SMDef.Unfold2(SecondaryCandidate)
+            If DxfExportConfig.PrioritizeMarkSurfaceTopFace AndAlso HasMarkLayer Then
+                Dim BestMarkFace As Inventor.Face = SelectBestFaceForMarkSurface(SMDef, FaceA, FaceB)
+                If BestMarkFace IsNot Nothing Then
+                    SMDef.Unfold2(BestMarkFace)
                     PartDoc.Update2(True)
                     Try : SMDef.FlatPattern.ExitEdit() : Catch : End Try
+                    ChangedFlatPattern = True
+
+                    ' If mark isn't visibly on TopFace yet and an opposing candidate exists, try the opposite face
+                    If Not IsMarkSurfaceOnFlatPatternTop(SMDef.FlatPattern, DxfExportConfig.MarkSurfaceLayerName) Then
+                        Dim AltFace As Inventor.Face = If(BestMarkFace Is FaceA, FaceB, FaceA)
+                        If AltFace IsNot Nothing Then
+                            SMDef.FlatPattern.Delete()
+                            PartDoc.Update2(True)
+                            SMDef.Unfold2(AltFace)
+                            PartDoc.Update2(True)
+                            Try : SMDef.FlatPattern.ExitEdit() : Catch : End Try
+                        End If
+                    End If
+                Else
+                    SMDef.Unfold()
+                    PartDoc.Update2(True)
+                    Try : SMDef.FlatPattern.ExitEdit() : Catch : End Try
+                    ChangedFlatPattern = True
                 End If
             Else
-                SMDef.Unfold()
-                PartDoc.Update2(True)
-                Try : SMDef.FlatPattern.ExitEdit() : Catch : End Try
+                ' Prefer majority BEND DOWN (or BEND UP if configured)
+                Dim PrimaryCandidate As Inventor.Face = If(FaceA IsNot Nothing, FaceA, FaceB)
+                Dim SecondaryCandidate As Inventor.Face = If(FaceA IsNot Nothing, FaceB, Nothing)
+
+                If PrimaryCandidate IsNot Nothing Then
+                    SMDef.Unfold2(PrimaryCandidate)
+                    PartDoc.Update2(True)
+                    Try : SMDef.FlatPattern.ExitEdit() : Catch : End Try
+                    ChangedFlatPattern = True
+
+                    Dim NewUp As Integer = 0
+                    Dim NewDown As Integer = 0
+                    CountFlatPatternBendDirections(SMDef.FlatPattern, NewUp, NewDown)
+
+                    Dim NeedsFlip As Boolean = If(DxfExportConfig.PreferBendDownWhenUnmarked, (NewUp > NewDown), (NewDown > NewUp))
+                    If NeedsFlip AndAlso SecondaryCandidate IsNot Nothing Then
+                        SMDef.FlatPattern.Delete()
+                        PartDoc.Update2(True)
+                        SMDef.Unfold2(SecondaryCandidate)
+                        PartDoc.Update2(True)
+                        Try : SMDef.FlatPattern.ExitEdit() : Catch : End Try
+                    End If
+                Else
+                    SMDef.Unfold()
+                    PartDoc.Update2(True)
+                    Try : SMDef.FlatPattern.ExitEdit() : Catch : End Try
+                    ChangedFlatPattern = True
+                End If
             End If
 
-            If DxfExportConfig.SavePartAfterFlatPatternRebuild Then
+            If ChangedFlatPattern AndAlso DxfExportConfig.SavePartAfterFlatPatternRebuild Then
                 Try : PartDoc.Save2(True) : Catch : End Try
             End If
         Finally
             If AllowCloseIfNotVisible AndAlso Not WasOpenVisible Then
-                Try : PartDoc.Close(True) : Catch : End Try
+                Try : PartDoc.Close(False) : Catch : End Try
             End If
             If PrevActiveDoc IsNot Nothing Then
                 Try : PrevActiveDoc.Activate() : Catch : End Try
@@ -394,6 +445,82 @@ Sub OrientFlatPatternMajorityUp(PartDoc As Inventor.PartDocument, AllowCloseIfNo
     Catch
     End Try
 End Sub
+
+Function PartHasMarkSurface(PartDoc As Inventor.PartDocument, LayerName As String) As Boolean
+    If PartDoc Is Nothing OrElse String.IsNullOrWhiteSpace(LayerName) Then Return False
+    Try
+        Dim PartDef As Inventor.PartComponentDefinition = CType(PartDoc.ComponentDefinition, Inventor.PartComponentDefinition)
+        For Each Sk As Inventor.PlanarSketch In PartDef.Sketches
+            For Each Ent As Inventor.SketchEntity In Sk.SketchEntities
+                Try
+                    If Ent.Layer IsNot Nothing AndAlso String.Equals(Ent.Layer.Name, LayerName, StringComparison.OrdinalIgnoreCase) Then
+                        Return True
+                    End If
+                Catch
+                End Try
+            Next
+        Next
+    Catch
+    End Try
+    Return False
+End Function
+
+Function SelectBestFaceForMarkSurface(SMDef As Inventor.SheetMetalComponentDefinition, FaceA As Inventor.Face, FaceB As Inventor.Face) As Inventor.Face
+    If FaceA Is Nothing Then Return FaceB
+    If FaceB Is Nothing Then Return FaceA
+
+    ' Score faces by whether sketches with IV_MARK_SURFACE sit on or near their planar side
+    Dim ScoreA As Integer = ScoreFaceForMarkSketches(SMDef, FaceA)
+    Dim ScoreB As Integer = ScoreFaceForMarkSketches(SMDef, FaceB)
+    Return If(ScoreA >= ScoreB, FaceA, FaceB)
+End Function
+
+Function ScoreFaceForMarkSketches(SMDef As Inventor.SheetMetalComponentDefinition, Face As Inventor.Face) As Integer
+    Dim Score As Integer = 0
+    Try
+        Dim Pln As Inventor.Plane = TryCast(Face.Geometry, Inventor.Plane)
+        If Pln Is Nothing Then Return 0
+        Dim Nrm As Inventor.UnitVector = Pln.Normal
+        Dim RootPt As Inventor.Point = Pln.RootPoint
+
+        For Each Sk As Inventor.PlanarSketch In SMDef.Sketches
+            Dim HasMark As Boolean = False
+            For Each Ent As Inventor.SketchEntity In Sk.SketchEntities
+                If Ent.Layer IsNot Nothing AndAlso String.Equals(Ent.Layer.Name, DxfExportConfig.MarkSurfaceLayerName, StringComparison.OrdinalIgnoreCase) Then
+                    HasMark = True
+                    Exit For
+                End If
+            Next
+            If Not HasMark Then Continue For
+
+            Dim SkOrigin As Inventor.Point = Sk.OriginPoint
+            Dim Dx As Double = SkOrigin.X - RootPt.X
+            Dim Dy As Double = SkOrigin.Y - RootPt.Y
+            Dim Dz As Double = SkOrigin.Z - RootPt.Z
+            Dim SignedDist As Double = (Dx * Nrm.X) + (Dy * Nrm.Y) + (Dz * Nrm.Z)
+            If SignedDist >= -0.05 Then Score += 10
+        Next
+    Catch
+    End Try
+    Return Score
+End Function
+
+Function IsMarkSurfaceOnFlatPatternTop(FP As Inventor.FlatPattern, LayerName As String) As Boolean
+    If FP Is Nothing OrElse String.IsNullOrWhiteSpace(LayerName) Then Return True
+    Try
+        If FP.TopFace Is Nothing Then Return True
+        For Each Sk As Inventor.PlanarSketch In FP.Sketches
+            For Each Ent As Inventor.SketchEntity In Sk.SketchEntities
+                If Ent.Layer IsNot Nothing AndAlso String.Equals(Ent.Layer.Name, LayerName, StringComparison.OrdinalIgnoreCase) Then
+                    Dim TopZ As Double = FP.TopFace.Evaluator.RangeBox.MaxPoint.Z
+                    If Sk.OriginPoint.Z >= (TopZ - 0.05) Then Return True
+                End If
+            Next
+        Next
+    Catch
+    End Try
+    Return True
+End Function
 
 Sub CountFlatPatternBendDirections(FP As Inventor.FlatPattern, ByRef UpCount As Integer, ByRef DownCount As Integer)
     UpCount = 0
@@ -462,4 +589,98 @@ Sub FindOpposingBroadFaces(SMDef As Inventor.SheetMetalComponentDefinition, ByRe
             End If
         Next
     Next
+End Sub
+
+
+' ============================================================
+' DXF POST-PROCESSOR (RGB 255,255,0 ON MARK LAYER + ENTITY STRIP)
+' ============================================================
+Sub PostProcessLaserDxf(DxfPath As String)
+    If String.IsNullOrWhiteSpace(DxfPath) OrElse Not System.IO.File.Exists(DxfPath) Then Exit Sub
+    If Not DxfExportConfig.ForceMarkLayerRgbYellow AndAlso Not DxfExportConfig.StripUnwantedLayersFromDxf Then Exit Sub
+
+    Try
+        Dim RawText As String = System.IO.File.ReadAllText(DxfPath)
+        Dim Sep As String = If(RawText.Contains(vbCrLf), vbCrLf, vbLf)
+        Dim Lines() As String = RawText.Split(New String() {vbCrLf, vbLf}, StringSplitOptions.None)
+
+        Dim StripSet As New System.Collections.Generic.HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
+        If DxfExportConfig.StripUnwantedLayersFromDxf AndAlso DxfExportConfig.LayersToStripFromDxf IsNot Nothing Then
+            For Each Lyr As String In DxfExportConfig.LayersToStripFromDxf
+                If Not String.IsNullOrWhiteSpace(Lyr) Then StripSet.Add(Lyr.Trim())
+            Next
+        End If
+
+        ' 1. Remove entities belonging to stripped layers in ENTITIES section
+        Dim FilteredLines As New System.Collections.Generic.List(Of String)(Lines.Length)
+        Dim InEntities As Boolean = False
+        Dim i As Integer = 0
+
+        While i < Lines.Length
+            Dim CodeStr As String = Lines(i).Trim()
+            Dim ValStr As String = If((i + 1) < Lines.Length, Lines(i + 1), "")
+
+            If CodeStr = "0" AndAlso String.Equals(ValStr.Trim(), "SECTION", StringComparison.OrdinalIgnoreCase) Then
+                Dim NextCode As String = If((i + 2) < Lines.Length, Lines(i + 2).Trim(), "")
+                Dim NextVal As String = If((i + 3) < Lines.Length, Lines(i + 3).Trim(), "")
+                If NextCode = "2" AndAlso String.Equals(NextVal, "ENTITIES", StringComparison.OrdinalIgnoreCase) Then
+                    InEntities = True
+                End If
+            ElseIf InEntities AndAlso CodeStr = "0" AndAlso String.Equals(ValStr.Trim(), "ENDSEC", StringComparison.OrdinalIgnoreCase) Then
+                InEntities = False
+            End If
+
+            If InEntities AndAlso CodeStr = "0" AndAlso Not String.Equals(ValStr.Trim(), "ENDSEC", StringComparison.OrdinalIgnoreCase) Then
+                ' Read complete DXF entity group starting at group code 0
+                Dim EntEndIdx As Integer = i + 2
+                Dim EntLayer As String = ""
+                While (EntEndIdx + 1) < Lines.Length
+                    Dim GC As String = Lines(EntEndIdx).Trim()
+                    Dim GV As String = Lines(EntEndIdx + 1)
+                    If GC = "0" Then Exit While
+                    If GC = "8" Then EntLayer = GV.Trim()
+                    EntEndIdx += 2
+                End While
+
+                If StripSet.Count > 0 AndAlso Not String.IsNullOrWhiteSpace(EntLayer) AndAlso StripSet.Contains(EntLayer) Then
+                    i = EntEndIdx
+                    Continue While
+                End If
+            End If
+
+            FilteredLines.Add(Lines(i))
+            i += 1
+        End While
+
+        ' 2. Set IV_MARK_SURFACE layer color to RGB (255, 255, 0) [ACI 2 = Yellow, 24-bit TrueColor = 16776960]
+        If DxfExportConfig.ForceMarkLayerRgbYellow AndAlso Not String.IsNullOrWhiteSpace(DxfExportConfig.MarkSurfaceLayerName) Then
+            Dim TargetLayer As String = DxfExportConfig.MarkSurfaceLayerName.Trim()
+            Dim TrueColorYellow As Integer = (255 * 65536) + (255 * 256) + 0 ' 16776960
+
+            For idx As Integer = 0 To FilteredLines.Count - 2
+                If FilteredLines(idx).Trim() = "2" AndAlso String.Equals(FilteredLines(idx + 1).Trim(), TargetLayer, StringComparison.OrdinalIgnoreCase) Then
+                    ' Look nearby inside this LAYER table entry for group code 62 (color) or 420 (true color)
+                    Dim Has420 As Boolean = False
+                    Dim ScanLimit As Integer = Math.Min(FilteredLines.Count - 2, idx + 20)
+                    For j As Integer = idx + 2 To ScanLimit Step 2
+                        Dim GC As String = FilteredLines(j).Trim()
+                        If GC = "0" Then Exit For
+                        If GC = "62" Then
+                            FilteredLines(j + 1) = "2"
+                        ElseIf GC = "420" Then
+                            FilteredLines(j + 1) = TrueColorYellow.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                            Has420 = True
+                        End If
+                    Next
+                    If Not Has420 Then
+                        FilteredLines.Insert(idx + 2, "420")
+                        FilteredLines.Insert(idx + 3, TrueColorYellow.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                    End If
+                End If
+            Next
+        End If
+
+        System.IO.File.WriteAllText(DxfPath, String.Join(Sep, FilteredLines))
+    Catch
+    End Try
 End Sub
