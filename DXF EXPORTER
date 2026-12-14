@@ -1,0 +1,465 @@
+Option Explicit On
+AddReference "System.Windows.Forms"
+
+' ============================================================
+' ONE-CLICK BATCH DXF FLAT PATTERN EXPORTER (Part + Batch Assembly)
+'
+' V0.1.0
+'
+' Exports clean flat-pattern DXFs for laser cutting / fabrication:
+'   - Auto-detects active Sheet Metal Part (.ipt) or Assembly (.iam)
+'   - Applies AllowedPartPatterns naming masks ('0' = digit, 'X' = letter)
+'   - Ensures Flat Pattern has majority of bends UP before exporting
+'   - Exports via FlatPattern.DataIO.WriteDataToFile with configurable
+'     AutoCAD DXF version and layer/visibility options
+'   - Saves to a dedicated "DXF Files" subfolder with batch summary
+' ============================================================
+
+
+Public Class DxfExportConfig
+    ' --- Accepted Part Naming Conventions ('0' = digit, 'X' = letter) ---
+    Public Shared AllowedPartPatterns As String() = { _
+        "0000-XXX-XX00-00", _
+        "00000-XXX-XX00-00", _
+        "0000-XX00-00", _
+        "00000-XX000-00XX", _
+        "00000-XX00-00XX", _
+        "00000-XX00-00"}
+
+    Public Shared EnforceNamingConventionInBatch As Boolean = True       ' True = batch mode only processes matching filenames
+    Public Shared EnforceNamingConventionOnSinglePart As Boolean = False  ' False = allows running on any open .ipt test part
+
+    ' --- Flat Pattern Rebuild Settings ---
+    Public Shared SavePartAfterFlatPatternRebuild As Boolean = True     ' True = saves .ipt after rebuilding a DOWN/locked flat pattern to UP
+
+    ' --- DXF Export Format & Layer Options (DataIO WriteDataToFile) ---
+    ' Adjust AcadVersion (e.g., 2004, 2000, R12) and layer names to match your laser CAM software.
+    ' Example to hide tangent/arc-center lines:
+    '   "FLAT PATTERN DXF?AcadVersion=2004&OuterProfileLayer=IV_OUTER_PROFILE&InteriorProfilesLayer=IV_INTERIOR_PROFILES&BendLayer=IV_BEND&InvisibleLayers=IV_TANGENT;IV_ARC_CENTERS"
+    Public Shared DxfFormatString As String = _
+        "FLAT PATTERN DXF?AcadVersion=2004" & _
+        "&OuterProfileLayer=IV_OUTER_PROFILE" & _
+        "&InteriorProfilesLayer=IV_INTERIOR_PROFILES" & _
+        "&BendLayer=IV_BEND" & _
+        "&TangentLayer=IV_TANGENT"
+
+    ' --- Output & Batch Settings ---
+    Public Shared OutputSubfolderName As String = "DXF Files"
+    Public Shared OverwriteExistingFiles As Boolean = True
+    Public Shared ClosePartsOpenedInBatch As Boolean = True
+End Class
+
+
+' ============================================================
+' MAIN ENTRY POINT (AUTO-DETECTS PART VS. ASSEMBLY)
+' ============================================================
+Sub Main()
+    Dim ActiveDoc As Inventor.Document = ThisApplication.ActiveDocument
+    If ActiveDoc Is Nothing Then
+        System.Windows.Forms.MessageBox.Show("Please open a Sheet Metal Part (.ipt) or Assembly (.iam) first.", "Batch DXF Export")
+        Exit Sub
+    End If
+
+    Select Case ActiveDoc.DocumentType
+        Case Inventor.DocumentTypeEnum.kPartDocumentObject
+            RunSinglePartDxfExport(CType(ActiveDoc, Inventor.PartDocument))
+
+        Case Inventor.DocumentTypeEnum.kAssemblyDocumentObject
+            RunBatchAssemblyDxfExport(CType(ActiveDoc, Inventor.AssemblyDocument))
+
+        Case Else
+            System.Windows.Forms.MessageBox.Show("Please run this rule from a Sheet Metal Part (.ipt) or Assembly (.iam).", "Batch DXF Export")
+    End Select
+End Sub
+
+
+' ============================================================
+' NAMING PATTERN MATCHER ('0' = DIGIT, 'X' = LETTER)
+' ============================================================
+Function MatchesAllowedPartPattern(Name As String, Patterns As String()) As Boolean
+    If String.IsNullOrWhiteSpace(Name) OrElse Patterns Is Nothing Then Return False
+
+    For Each Pattern As String In Patterns
+        If String.IsNullOrWhiteSpace(Pattern) Then Continue For
+        Dim RegexPattern As String = BuildRegexFromMask(Pattern)
+        If System.Text.RegularExpressions.Regex.IsMatch(Name, RegexPattern, System.Text.RegularExpressions.RegexOptions.IgnoreCase) Then
+            Return True
+        End If
+    Next
+
+    Return False
+End Function
+
+Function BuildRegexFromMask(Mask As String) As String
+    Dim Sb As New System.Text.StringBuilder("^")
+    For Each Ch As Char In Mask.Trim()
+        Select Case Ch
+            Case "0"c
+                Sb.Append("[0-9]")
+            Case "X"c, "x"c
+                Sb.Append("[A-Za-z]")
+            Case Else
+                Sb.Append(System.Text.RegularExpressions.Regex.Escape(Ch.ToString()))
+        End Select
+    Next
+    Sb.Append("$")
+    Return Sb.ToString()
+End Function
+
+
+' ============================================================
+' MODE 1: SINGLE SHEET METAL PART (.IPT)
+' ============================================================
+Sub RunSinglePartDxfExport(PartDoc As Inventor.PartDocument)
+    If Not (TypeOf PartDoc.ComponentDefinition Is Inventor.SheetMetalComponentDefinition) Then
+        System.Windows.Forms.MessageBox.Show("The active part is not a Sheet Metal component.", "Batch DXF Export")
+        Exit Sub
+    End If
+
+    If String.IsNullOrWhiteSpace(PartDoc.FullFileName) Then
+        System.Windows.Forms.MessageBox.Show("Please save the part file before exporting its DXF.", "Batch DXF Export")
+        Exit Sub
+    End If
+
+    Dim PartName As String = System.IO.Path.GetFileNameWithoutExtension(PartDoc.FullFileName)
+    If DxfExportConfig.EnforceNamingConventionOnSinglePart AndAlso _
+       Not MatchesAllowedPartPattern(PartName, DxfExportConfig.AllowedPartPatterns) Then
+        System.Windows.Forms.MessageBox.Show( _
+            "Part filename '" & PartName & "' does not match any pattern in AllowedPartPatterns.", _
+            "Batch DXF Export", System.Windows.Forms.MessageBoxButtons.OK, System.Windows.Forms.MessageBoxIcon.Warning)
+        Exit Sub
+    End If
+
+    Dim OutputFolder As String = GetOrCreateOutputFolder(System.IO.Path.GetDirectoryName(PartDoc.FullFileName))
+    Dim SavedDxfPath As String = ""
+    Dim ErrMsg As String = ""
+
+    If ExportSinglePartFlatPatternDxf(PartDoc, OutputFolder, False, SavedDxfPath, ErrMsg) Then
+        System.Windows.Forms.MessageBox.Show( _
+            "DXF exported successfully:" & vbCrLf & "• " & SavedDxfPath, _
+            "Batch DXF Export", System.Windows.Forms.MessageBoxButtons.OK, System.Windows.Forms.MessageBoxIcon.Information)
+    Else
+        System.Windows.Forms.MessageBox.Show( _
+            "Failed to export DXF:" & vbCrLf & ErrMsg, _
+            "Batch DXF Export", System.Windows.Forms.MessageBoxButtons.OK, System.Windows.Forms.MessageBoxIcon.Error)
+    End If
+End Sub
+
+
+' ============================================================
+' MODE 2: BATCH ASSEMBLY DXF EXPORT (.IAM)
+' ============================================================
+Sub RunBatchAssemblyDxfExport(AssemblyDoc As Inventor.AssemblyDocument)
+    If String.IsNullOrWhiteSpace(AssemblyDoc.FullFileName) Then
+        System.Windows.Forms.MessageBox.Show("Please save the assembly file before running batch DXF export.", "Batch DXF Export")
+        Exit Sub
+    End If
+
+    Dim SheetMetalDocs As New System.Collections.Generic.Dictionary(Of String, Inventor.PartDocument)(StringComparer.OrdinalIgnoreCase)
+    Dim SkippedByNameCount As Integer = 0
+    CollectEligibleSheetMetalParts(AssemblyDoc.ComponentDefinition.Occurrences, SheetMetalDocs, SkippedByNameCount)
+
+    If SheetMetalDocs.Count = 0 Then
+        Dim EmptyMsg As String = "No eligible Sheet Metal parts were found in this assembly."
+        If SkippedByNameCount > 0 Then
+            EmptyMsg &= vbCrLf & "(" & SkippedByNameCount & " sheet-metal part(s) were skipped because their filenames did not match AllowedPartPatterns.)"
+        End If
+        System.Windows.Forms.MessageBox.Show(EmptyMsg, "Batch DXF Export")
+        Exit Sub
+    End If
+
+    Dim OutputFolder As String = GetOrCreateOutputFolder(System.IO.Path.GetDirectoryName(AssemblyDoc.FullFileName))
+    Dim ExportedCount As Integer = 0
+    Dim SkippedExistingCount As Integer = 0
+    Dim FailedList As New System.Collections.Generic.List(Of String)
+
+    For Each Kvp In SheetMetalDocs
+        Dim PartDoc As Inventor.PartDocument = Kvp.Value
+        Dim PartFileName As String = System.IO.Path.GetFileName(PartDoc.FullFileName)
+        Dim DxfOut As String = ""
+        Dim ErrOut As String = ""
+
+        Dim TargetDxf As String = System.IO.Path.Combine( _
+            OutputFolder, System.IO.Path.GetFileNameWithoutExtension(PartDoc.FullFileName) & ".dxf")
+
+        If Not DxfExportConfig.OverwriteExistingFiles AndAlso System.IO.File.Exists(TargetDxf) Then
+            SkippedExistingCount += 1
+            Continue For
+        End If
+
+        If ExportSinglePartFlatPatternDxf(PartDoc, OutputFolder, DxfExportConfig.ClosePartsOpenedInBatch, DxfOut, ErrOut) Then
+            ExportedCount += 1
+        Else
+            FailedList.Add(PartFileName & " (" & ErrOut & ")")
+        End If
+    Next
+
+    Dim Summary As String = _
+        "Batch DXF Export Complete!" & vbCrLf & vbCrLf & _
+        "• Exported: " & ExportedCount & " of " & SheetMetalDocs.Count & " part(s)" & vbCrLf & _
+        "• Output Folder: " & OutputFolder
+
+    If SkippedExistingCount > 0 Then
+        Summary &= vbCrLf & "• Existing DXFs kept (overwrite disabled): " & SkippedExistingCount
+    End If
+    If SkippedByNameCount > 0 Then
+        Summary &= vbCrLf & "• Unmatched filenames skipped: " & SkippedByNameCount
+    End If
+    If FailedList.Count > 0 Then
+        Summary &= vbCrLf & vbCrLf & "Failed:" & vbCrLf & "• " & String.Join(vbCrLf & "• ", FailedList)
+    End If
+
+    Summary &= vbCrLf & vbCrLf & "Open the DXF output folder now?"
+
+    If System.Windows.Forms.MessageBox.Show(Summary, "Batch DXF Export Complete", System.Windows.Forms.MessageBoxButtons.YesNo, System.Windows.Forms.MessageBoxIcon.Information) = System.Windows.Forms.DialogResult.Yes Then
+        Try : System.Diagnostics.Process.Start("explorer.exe", OutputFolder) : Catch : End Try
+    End If
+End Sub
+
+Sub CollectEligibleSheetMetalParts( _
+    Occurrences As Inventor.ComponentOccurrences, _
+    SheetMetalDocs As System.Collections.Generic.Dictionary(Of String, Inventor.PartDocument), _
+    ByRef SkippedByNameCount As Integer)
+
+    For Each Occ As Inventor.ComponentOccurrence In Occurrences
+        If Occ.Suppressed Then Continue For
+
+        If Occ.DefinitionDocumentType = Inventor.DocumentTypeEnum.kAssemblyDocumentObject Then
+            Dim SubDoc As Inventor.AssemblyDocument = TryCast(Occ.Definition.Document, Inventor.AssemblyDocument)
+            If SubDoc IsNot Nothing Then CollectEligibleSheetMetalParts(SubDoc.ComponentDefinition.Occurrences, SheetMetalDocs, SkippedByNameCount)
+            Continue For
+        End If
+
+        Dim PartDoc As Inventor.PartDocument = TryCast(Occ.Definition.Document, Inventor.PartDocument)
+        If PartDoc Is Nothing OrElse String.IsNullOrWhiteSpace(PartDoc.FullFileName) Then Continue For
+        If Not (TypeOf PartDoc.ComponentDefinition Is Inventor.SheetMetalComponentDefinition) Then Continue For
+
+        If DxfExportConfig.EnforceNamingConventionInBatch Then
+            Dim PartName As String = System.IO.Path.GetFileNameWithoutExtension(PartDoc.FullFileName)
+            If Not MatchesAllowedPartPattern(PartName, DxfExportConfig.AllowedPartPatterns) Then
+                SkippedByNameCount += 1
+                Continue For
+            End If
+        End If
+
+        If Not SheetMetalDocs.ContainsKey(PartDoc.FullFileName) Then
+            SheetMetalDocs.Add(PartDoc.FullFileName, PartDoc)
+        End If
+    Next
+End Sub
+
+
+' ============================================================
+' CORE DXF EXPORT PIPELINE (BEND-UP CHECK + FLAT PATTERN DXF)
+' ============================================================
+Function ExportSinglePartFlatPatternDxf( _
+    PartDoc As Inventor.PartDocument, _
+    OutputFolder As String, _
+    AllowCloseIfNotVisible As Boolean, _
+    ByRef OutDxfPath As String, _
+    ByRef OutError As String) As Boolean
+
+    Dim StepName As String = "Init"
+    Try
+        StepName = "1. OrientFlatPatternMajorityUp"
+        OrientFlatPatternMajorityUp(PartDoc, AllowCloseIfNotVisible)
+
+        StepName = "2. ValidateFlatPattern"
+        Dim SMDef As Inventor.SheetMetalComponentDefinition = CType(PartDoc.ComponentDefinition, Inventor.SheetMetalComponentDefinition)
+        If Not SMDef.HasFlatPattern OrElse SMDef.FlatPattern Is Nothing Then
+            OutError = "Could not create or access FlatPattern."
+            Return False
+        End If
+
+        StepName = "3. WriteDataToFile"
+        Dim BaseName As String = System.IO.Path.GetFileNameWithoutExtension(PartDoc.FullFileName)
+        Dim DxfPath As String = System.IO.Path.Combine(OutputFolder, BaseName & ".dxf")
+
+        Dim PrevSilent As Boolean = ThisApplication.SilentOperation
+        ThisApplication.SilentOperation = True
+        Try
+            SMDef.FlatPattern.DataIO.WriteDataToFile(DxfExportConfig.DxfFormatString, DxfPath)
+        Finally
+            ThisApplication.SilentOperation = PrevSilent
+            Try : SMDef.FlatPattern.ExitEdit() : Catch : End Try
+        End Try
+
+        OutDxfPath = DxfPath
+        Return True
+    Catch ex As Exception
+        OutError = "At [" & StepName & "]: " & ex.Message
+        Return False
+    End Try
+End Function
+
+Function GetOrCreateOutputFolder(BaseFolder As String) As String
+    Dim TargetFolder As String = If(String.IsNullOrWhiteSpace(DxfExportConfig.OutputSubfolderName), _
+                                    BaseFolder, _
+                                    System.IO.Path.Combine(BaseFolder, DxfExportConfig.OutputSubfolderName))
+    If Not System.IO.Directory.Exists(TargetFolder) Then
+        System.IO.Directory.CreateDirectory(TargetFolder)
+    End If
+    Return TargetFolder
+End Function
+
+
+' ============================================================
+' BEND-UP FLAT PATTERN ORIENTATION LOGIC
+' ============================================================
+Sub OrientFlatPatternMajorityUp(PartDoc As Inventor.PartDocument, AllowCloseIfNotVisible As Boolean)
+    Try
+        Dim SMDef As Inventor.SheetMetalComponentDefinition = CType(PartDoc.ComponentDefinition, Inventor.SheetMetalComponentDefinition)
+
+        If SMDef.HasFlatPattern Then
+            Dim ExistingUp As Integer = 0
+            Dim ExistingDown As Integer = 0
+            CountFlatPatternBendDirections(SMDef.FlatPattern, ExistingUp, ExistingDown)
+
+            If (ExistingUp + ExistingDown) > 0 AndAlso ExistingUp >= ExistingDown Then
+                Try : SMDef.FlatPattern.ExitEdit() : Catch : End Try
+                Exit Sub
+            End If
+        End If
+
+        If Not PartDoc.IsModifiable Then
+            If Not SMDef.HasFlatPattern Then
+                Try : SMDef.Unfold() : Catch : End Try
+            End If
+            Exit Sub
+        End If
+
+        Dim PrevActiveDoc As Inventor.Document = ThisApplication.ActiveDocument
+        Dim WasOpenVisible As Boolean = (PartDoc.Views.Count > 0)
+
+        Try
+            If Not WasOpenVisible Then
+                ThisApplication.Documents.Open(PartDoc.FullFileName, True)
+            ElseIf PrevActiveDoc IsNot PartDoc Then
+                PartDoc.Activate()
+            End If
+
+            Try
+                While SMDef.ASideDefinitions.Count > 0
+                    SMDef.ASideDefinitions.Item(1).Delete()
+                End While
+            Catch
+            End Try
+
+            If SMDef.HasFlatPattern Then
+                Try : SMDef.FlatPattern.ExitEdit() : Catch : End Try
+                SMDef.FlatPattern.Delete()
+                PartDoc.Update2(True)
+            End If
+
+            Dim FaceA As Inventor.Face = Nothing
+            Dim FaceB As Inventor.Face = Nothing
+            FindOpposingBroadFaces(SMDef, FaceA, FaceB)
+
+            Dim PrimaryCandidate As Inventor.Face = If(FaceB IsNot Nothing, FaceB, FaceA)
+            Dim SecondaryCandidate As Inventor.Face = If(FaceB IsNot Nothing, FaceA, Nothing)
+
+            If PrimaryCandidate IsNot Nothing Then
+                SMDef.Unfold2(PrimaryCandidate)
+                PartDoc.Update2(True)
+                Try : SMDef.FlatPattern.ExitEdit() : Catch : End Try
+
+                Dim NewUp As Integer = 0
+                Dim NewDown As Integer = 0
+                CountFlatPatternBendDirections(SMDef.FlatPattern, NewUp, NewDown)
+
+                If NewDown > NewUp AndAlso SecondaryCandidate IsNot Nothing Then
+                    SMDef.FlatPattern.Delete()
+                    PartDoc.Update2(True)
+                    SMDef.Unfold2(SecondaryCandidate)
+                    PartDoc.Update2(True)
+                    Try : SMDef.FlatPattern.ExitEdit() : Catch : End Try
+                End If
+            Else
+                SMDef.Unfold()
+                PartDoc.Update2(True)
+                Try : SMDef.FlatPattern.ExitEdit() : Catch : End Try
+            End If
+
+            If DxfExportConfig.SavePartAfterFlatPatternRebuild Then
+                Try : PartDoc.Save2(True) : Catch : End Try
+            End If
+        Finally
+            If AllowCloseIfNotVisible AndAlso Not WasOpenVisible Then
+                Try : PartDoc.Close(True) : Catch : End Try
+            End If
+            If PrevActiveDoc IsNot Nothing Then
+                Try : PrevActiveDoc.Activate() : Catch : End Try
+            End If
+        End Try
+    Catch
+    End Try
+End Sub
+
+Sub CountFlatPatternBendDirections(FP As Inventor.FlatPattern, ByRef UpCount As Integer, ByRef DownCount As Integer)
+    UpCount = 0
+    DownCount = 0
+    If FP Is Nothing Then Exit Sub
+
+    Try
+        For Each Res As Inventor.FlatBendResult In FP.FlatBendResults
+            If Res Is Nothing Then Continue For
+            If Res.IsDirectionUp Then UpCount += 1 Else DownCount += 1
+        Next
+    Catch
+    End Try
+
+    If (UpCount + DownCount) = 0 Then
+        Try
+            For Each E As Inventor.Edge In FP.GetEdgesOfType(Inventor.FlatPatternEdgeTypeEnum.kBendUpFlatPatternEdge, True)
+                UpCount += 1
+            Next
+            For Each E As Inventor.Edge In FP.GetEdgesOfType(Inventor.FlatPatternEdgeTypeEnum.kBendDownFlatPatternEdge, True)
+                DownCount += 1
+            Next
+        Catch
+        End Try
+    End If
+End Sub
+
+Sub FindOpposingBroadFaces(SMDef As Inventor.SheetMetalComponentDefinition, ByRef FaceA As Inventor.Face, ByRef FaceB As Inventor.Face)
+    FaceA = Nothing
+    FaceB = Nothing
+
+    Dim MaxArea As Double = -1.0
+    For Each Body As Inventor.SurfaceBody In SMDef.SurfaceBodies
+        If Not Body.IsSolid Then Continue For
+        For Each F As Inventor.Face In Body.Faces
+            If F.SurfaceType = Inventor.SurfaceTypeEnum.kPlaneSurface AndAlso F.Evaluator.Area > MaxArea Then
+                MaxArea = F.Evaluator.Area
+                FaceA = F
+            End If
+        Next
+    Next
+
+    If FaceA Is Nothing Then Exit Sub
+
+    Dim EvalA As Inventor.SurfaceEvaluator = FaceA.Evaluator
+    Dim PA() As Double = {(EvalA.ParamRangeRect.MinPoint.X + EvalA.ParamRangeRect.MaxPoint.X) / 2.0, _
+                          (EvalA.ParamRangeRect.MinPoint.Y + EvalA.ParamRangeRect.MaxPoint.Y) / 2.0}
+    Dim NA() As Double = {}
+    EvalA.GetNormal(PA, NA)
+
+    Dim BestOppArea As Double = -1.0
+    For Each Body As Inventor.SurfaceBody In SMDef.SurfaceBodies
+        If Not Body.IsSolid Then Continue For
+        For Each F As Inventor.Face In Body.Faces
+            If F Is FaceA OrElse F.SurfaceType <> Inventor.SurfaceTypeEnum.kPlaneSurface Then Continue For
+            Dim EvalB As Inventor.SurfaceEvaluator = F.Evaluator
+            Dim PB() As Double = {(EvalB.ParamRangeRect.MinPoint.X + EvalB.ParamRangeRect.MaxPoint.X) / 2.0, _
+                                  (EvalB.ParamRangeRect.MinPoint.Y + EvalB.ParamRangeRect.MaxPoint.Y) / 2.0}
+            Dim NB() As Double = {}
+            EvalB.GetNormal(PB, NB)
+
+            Dim Dot As Double = (NA(0) * NB(0)) + (NA(1) * NB(1)) + (NA(2) * NB(2))
+            If Dot < -0.95 AndAlso EvalB.Area > BestOppArea Then
+                BestOppArea = EvalB.Area
+                FaceB = F
+            End If
+        Next
+    Next
+End Sub
