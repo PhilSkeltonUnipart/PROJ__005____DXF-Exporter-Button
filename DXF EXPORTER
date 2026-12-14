@@ -1,13 +1,12 @@
 Option Explicit On
-
 AddReference "System.Windows.Forms"
 
 ' ============================================================
 ' ONE-CLICK BATCH DXF FLAT PATTERN EXPORTER (Part + Batch Assembly)
 '
-' V0.2.0
+' V0.3.2
 '
-' Exports clean flat-pattern DXFs for laser cutting / etching:
+' Exports clean flat-pattern DXFs + combined assembly job-sheet CSV:
 '   - Auto-detects active Sheet Metal Part (.ipt) or Assembly (.iam)
 '   - Applies AllowedPartPatterns naming masks ('0' = digit, 'X' = letter)
 '   - Prioritizes flat pattern face so IV_MARK_SURFACE (marks/etches/text)
@@ -15,8 +14,11 @@ AddReference "System.Windows.Forms"
 '     cut edges facing outward after bending
 '   - Routes cut/feature geometry to Layer "0", keeps IV_MARK_SURFACE on its
 '     own layer with RGB (255,255,0), hides bend/tangent/center layers, and
-'     optionally strips bend/center-dot entities from the DXF file
-'   - Saves to a dedicated "DXF Files" subfolder with batch summary
+'     strips bend/center-dot entities from the DXF file
+'   - Writes a single combined headerless .csv per assembly into "DXF Files"
+'     with Column A pointing to the exported .dxf path, Column D as "mm",
+'     Column E as numeric mm thickness, and leading "1:" prefixes stripped
+'     before material code resolution
 ' ============================================================
 
 
@@ -52,6 +54,33 @@ Public Class DxfExportConfig
     Public Shared StripUnwantedLayersFromDxf As Boolean = True          ' Removes bend/tangent/center entities even if CAM reads off layers
     Public Shared LayersToStripFromDxf As String() = { _
         "IV_BEND", "IV_BEND_DOWN", "IV_TANGENT", "IV_ARC_CENTERS", "IV_TOOL_CENTER", "IV_ROLL", "IV_ROLL_TANGENT"}
+
+    ' --- Job Sheet CSV Export Settings (Combined Assembly CSV, No Headers) ---
+    Public Shared ExportCombinedAssemblyCsv As Boolean = True
+    Public Shared IncludeCsvHeaderRow As Boolean = False                ' False = no column titles in generated CSVs
+    Public Shared UnitColumnLabel As String = "mm"                      ' Column D value
+    Public Shared DefaultTooling As String = "7.5/N2/Standard"
+    Public Shared TitaniumTooling As String = "7.5/ARGON/Standard"
+
+    ' Edit CAD material name -> internal material code mappings here
+    Public Shared MaterialCodeMap As New System.Collections.Generic.Dictionary(Of String, String)(StringComparer.OrdinalIgnoreCase) From {
+        {"Stainless Steel", "AISI321"},
+        {"SS", "AISI321"},
+        {"SS 304", "AISI321"},
+        {"SS 316", "AISI321"},
+        {"Stainless Steel 304", "AISI321"},
+        {"Stainless Steel 316", "AISI321"},
+        {"Mild Steel", "MS355"},
+        {"MS", "MS355"},
+        {"Mild Steel BZP", "MS355"},
+        {"MS 275", "MS355"},
+        {"MS 355", "MS355"},
+        {"MS 460", "MS355"},
+        {"MS 700", "MS355"},
+        {"Titanium", "TITANIUM"},
+        {"TI", "TITANIUM"},
+        {"Titanium Grade 5", "TITANIUM"}
+    }
 
     ' --- Output & Batch Settings ---
     Public Shared OutputSubfolderName As String = "DXF Files"
@@ -157,7 +186,7 @@ End Sub
 
 
 ' ============================================================
-' MODE 2: BATCH ASSEMBLY DXF EXPORT (.IAM)
+' MODE 2: BATCH ASSEMBLY DXF EXPORT (.IAM) + COMBINED CSV
 ' ============================================================
 Sub RunBatchAssemblyDxfExport(AssemblyDoc As Inventor.AssemblyDocument)
     If String.IsNullOrWhiteSpace(AssemblyDoc.FullFileName) Then
@@ -166,8 +195,9 @@ Sub RunBatchAssemblyDxfExport(AssemblyDoc As Inventor.AssemblyDocument)
     End If
 
     Dim SheetMetalDocs As New System.Collections.Generic.Dictionary(Of String, Inventor.PartDocument)(StringComparer.OrdinalIgnoreCase)
+    Dim PartQuantities As New System.Collections.Generic.Dictionary(Of String, Integer)(StringComparer.OrdinalIgnoreCase)
     Dim SkippedByNameCount As Integer = 0
-    CollectEligibleSheetMetalParts(AssemblyDoc.ComponentDefinition.Occurrences, SheetMetalDocs, SkippedByNameCount)
+    CollectEligibleSheetMetalParts(AssemblyDoc.ComponentDefinition.Occurrences, SheetMetalDocs, PartQuantities, SkippedByNameCount)
 
     If SheetMetalDocs.Count = 0 Then
         Dim EmptyMsg As String = "No eligible Sheet Metal parts were found in this assembly."
@@ -182,10 +212,12 @@ Sub RunBatchAssemblyDxfExport(AssemblyDoc As Inventor.AssemblyDocument)
     Dim ExportedCount As Integer = 0
     Dim SkippedExistingCount As Integer = 0
     Dim FailedList As New System.Collections.Generic.List(Of String)
+    Dim CsvRows As New System.Collections.Generic.List(Of JobSheetPartRow)
 
     For Each Kvp In SheetMetalDocs
         Dim PartDoc As Inventor.PartDocument = Kvp.Value
         Dim PartFileName As String = System.IO.Path.GetFileName(PartDoc.FullFileName)
+        Dim Qty As Integer = If(PartQuantities.ContainsKey(PartDoc.FullFileName), PartQuantities(PartDoc.FullFileName), 1)
         Dim DxfOut As String = ""
         Dim ErrOut As String = ""
 
@@ -194,21 +226,32 @@ Sub RunBatchAssemblyDxfExport(AssemblyDoc As Inventor.AssemblyDocument)
 
         If Not DxfExportConfig.OverwriteExistingFiles AndAlso System.IO.File.Exists(TargetDxf) Then
             SkippedExistingCount += 1
+            CsvRows.Add(New JobSheetPartRow With {.PartDoc = PartDoc, .DxfPath = TargetDxf, .Quantity = Qty})
             Continue For
         End If
 
         If ExportSinglePartFlatPatternDxf(PartDoc, OutputFolder, DxfExportConfig.ClosePartsOpenedInBatch, DxfOut, ErrOut) Then
             ExportedCount += 1
+            CsvRows.Add(New JobSheetPartRow With {.PartDoc = PartDoc, .DxfPath = DxfOut, .Quantity = Qty})
         Else
             FailedList.Add(PartFileName & " (" & ErrOut & ")")
         End If
     Next
+
+    Dim AsmBaseName As String = System.IO.Path.GetFileNameWithoutExtension(AssemblyDoc.FullFileName)
+    Dim CsvPath As String = ""
+    If DxfExportConfig.ExportCombinedAssemblyCsv AndAlso CsvRows.Count > 0 Then
+        CsvPath = ExportCombinedJobSheetCsv(OutputFolder, AsmBaseName, CsvRows)
+    End If
 
     Dim Summary As String = _
         "Batch DXF Export Complete!" & vbCrLf & vbCrLf & _
         "• Exported: " & ExportedCount & " of " & SheetMetalDocs.Count & " part(s)" & vbCrLf & _
         "• Output Folder: " & OutputFolder
 
+    If Not String.IsNullOrWhiteSpace(CsvPath) Then
+        Summary &= vbCrLf & "• Combined CSV: " & System.IO.Path.GetFileName(CsvPath) & " (" & CsvRows.Count & " row(s))"
+    End If
     If SkippedExistingCount > 0 Then
         Summary &= vbCrLf & "• Existing DXFs kept (overwrite disabled): " & SkippedExistingCount
     End If
@@ -229,6 +272,7 @@ End Sub
 Sub CollectEligibleSheetMetalParts( _
     Occurrences As Inventor.ComponentOccurrences, _
     SheetMetalDocs As System.Collections.Generic.Dictionary(Of String, Inventor.PartDocument), _
+    PartQuantities As System.Collections.Generic.Dictionary(Of String, Integer), _
     ByRef SkippedByNameCount As Integer)
 
     For Each Occ As Inventor.ComponentOccurrence In Occurrences
@@ -236,7 +280,9 @@ Sub CollectEligibleSheetMetalParts( _
 
         If Occ.DefinitionDocumentType = Inventor.DocumentTypeEnum.kAssemblyDocumentObject Then
             Dim SubDoc As Inventor.AssemblyDocument = TryCast(Occ.Definition.Document, Inventor.AssemblyDocument)
-            If SubDoc IsNot Nothing Then CollectEligibleSheetMetalParts(SubDoc.ComponentDefinition.Occurrences, SheetMetalDocs, SkippedByNameCount)
+            If SubDoc IsNot Nothing Then
+                CollectEligibleSheetMetalParts(SubDoc.ComponentDefinition.Occurrences, SheetMetalDocs, PartQuantities, SkippedByNameCount)
+            End If
             Continue For
         End If
 
@@ -254,9 +300,124 @@ Sub CollectEligibleSheetMetalParts( _
 
         If Not SheetMetalDocs.ContainsKey(PartDoc.FullFileName) Then
             SheetMetalDocs.Add(PartDoc.FullFileName, PartDoc)
+            PartQuantities(PartDoc.FullFileName) = 1
+        Else
+            PartQuantities(PartDoc.FullFileName) += 1
         End If
     Next
 End Sub
+
+
+' ============================================================
+' COMBINED HEADERLESS JOB SHEET CSV EXPORT
+' Columns:
+'   A: Exported DXF full file path (with name and .dxf extension)
+'   B: Quantity of that part in the assembly
+'   C: Material code (mapped from CAD material name, stripping "1:" prefix)
+'   D: Unit label ("mm")
+'   E: Material thickness measurement value (always in mm)
+'   F: Tooling ("7.5/ARGON/Standard" for titanium, else "7.5/N2/Standard")
+' ============================================================
+Function ExportCombinedJobSheetCsv( _
+    OutputFolder As String, _
+    BaseFileName As String, _
+    PartEntries As System.Collections.Generic.List(Of JobSheetPartRow)) As String
+
+    If PartEntries Is Nothing OrElse PartEntries.Count = 0 Then Return ""
+
+    Dim CsvPath As String = System.IO.Path.Combine(OutputFolder, BaseFileName & "_JobSheet.csv")
+    Dim Sb As New System.Text.StringBuilder()
+
+    If DxfExportConfig.IncludeCsvHeaderRow Then
+        Sb.AppendLine("DXF File Path,Quantity,Material Code,Sheet Metal Thickness,Thickness (mm),Tooling")
+    End If
+
+    For Each Row In PartEntries
+        Dim RawMatName As String = GetCadMaterialName(Row.PartDoc)
+        Dim CleanMatName As String = CleanCadMaterialName(RawMatName)
+        Dim MatCode As String = ResolveMaterialCode(CleanMatName)
+        Dim ThickMM As Double = GetSheetMetalThicknessMM(Row.PartDoc)
+        Dim UnitStr As String = DxfExportConfig.UnitColumnLabel
+        Dim ThickNumStr As String = ThickMM.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture)
+        Dim ToolingStr As String = ResolveToolingForMaterial(CleanMatName, MatCode)
+
+        Sb.AppendLine(String.Join(",", { _
+            CsvEscape(Row.DxfPath), _
+            Row.Quantity.ToString(System.Globalization.CultureInfo.InvariantCulture), _
+            CsvEscape(MatCode), _
+            CsvEscape(UnitStr), _
+            CsvEscape(ThickNumStr), _
+            CsvEscape(ToolingStr) _
+        }))
+    Next
+
+    System.IO.File.WriteAllText(CsvPath, Sb.ToString(), New System.Text.UTF8Encoding(False))
+    Return CsvPath
+End Function
+
+Public Class JobSheetPartRow
+    Public PartDoc As Inventor.PartDocument
+    Public DxfPath As String
+    Public Quantity As Integer
+End Class
+
+Function GetCadMaterialName(PartDoc As Inventor.PartDocument) As String
+    If PartDoc Is Nothing Then Return ""
+    Try
+        If PartDoc.ActiveMaterial IsNot Nothing AndAlso Not String.IsNullOrWhiteSpace(PartDoc.ActiveMaterial.Name) Then
+            Return PartDoc.ActiveMaterial.Name.Trim()
+        End If
+    Catch
+    End Try
+    Try
+        Return PartDoc.PropertySets.Item("Design Tracking Properties").Item("Material").Value.ToString().Trim()
+    Catch
+        Return ""
+    End Try
+End Function
+
+Function CleanCadMaterialName(RawName As String) As String
+    If String.IsNullOrWhiteSpace(RawName) Then Return ""
+    Dim Cleaned As String = RawName.Trim()
+    Cleaned = System.Text.RegularExpressions.Regex.Replace(Cleaned, "^\d+\s*:\s*", "")
+    Return Cleaned.Trim()
+End Function
+
+Function ResolveMaterialCode(CadMaterialName As String) As String
+    Dim Cleaned As String = CleanCadMaterialName(CadMaterialName)
+    If String.IsNullOrWhiteSpace(Cleaned) Then Return ""
+    If DxfExportConfig.MaterialCodeMap IsNot Nothing AndAlso DxfExportConfig.MaterialCodeMap.ContainsKey(Cleaned) Then
+        Return DxfExportConfig.MaterialCodeMap(Cleaned)
+    End If
+
+    Dim UpperName As String = Cleaned.ToUpperInvariant()
+    If UpperName.Contains("TITANIUM") OrElse UpperName.StartsWith("TI") Then Return "TITANIUM"
+    If UpperName.Contains("STAINLESS") OrElse UpperName.StartsWith("SS") Then Return "AISI321"
+    If UpperName.Contains("MILD STEEL") OrElse UpperName.StartsWith("MS") Then Return "MS355"
+    Return Cleaned
+End Function
+
+Function GetSheetMetalThicknessMM(PartDoc As Inventor.PartDocument) As Double
+    Try
+        Dim SMDef As Inventor.SheetMetalComponentDefinition = CType(PartDoc.ComponentDefinition, Inventor.SheetMetalComponentDefinition)
+        Return Math.Round(PartDoc.UnitsOfMeasure.ConvertUnits(SMDef.Thickness.Value, "cm", "mm"), 3)
+    Catch
+        Return 0.0
+    End Try
+End Function
+
+Function ResolveToolingForMaterial(CadMaterialName As String, MatCode As String) As String
+    If (Not String.IsNullOrWhiteSpace(CadMaterialName) AndAlso CadMaterialName.IndexOf("titanium", StringComparison.OrdinalIgnoreCase) >= 0) OrElse _
+       (Not String.IsNullOrWhiteSpace(MatCode) AndAlso MatCode.IndexOf("TITANIUM", StringComparison.OrdinalIgnoreCase) >= 0) Then
+        Return DxfExportConfig.TitaniumTooling
+    End If
+    Return DxfExportConfig.DefaultTooling
+End Function
+
+Function CsvEscape(Value As String) As String
+    If Value Is Nothing Then Value = ""
+    Return """" & Value.Replace("""", """""") & """"
+End Function
 
 
 ' ============================================================
@@ -344,7 +505,6 @@ Sub OrientFlatPatternForLaserExport(PartDoc As Inventor.PartDocument, AllowClose
                 PartDoc.Activate()
             End If
 
-            ' If no mark priority applies and existing flat pattern already meets bend preference, keep it
             If Not (DxfExportConfig.PrioritizeMarkSurfaceTopFace AndAlso HasMarkLayer) AndAlso SMDef.HasFlatPattern Then
                 Dim UpCnt As Integer = 0
                 Dim DownCnt As Integer = 0
@@ -383,7 +543,6 @@ Sub OrientFlatPatternForLaserExport(PartDoc As Inventor.PartDocument, AllowClose
                     Try : SMDef.FlatPattern.ExitEdit() : Catch : End Try
                     ChangedFlatPattern = True
 
-                    ' If mark isn't visibly on TopFace yet and an opposing candidate exists, try the opposite face
                     If Not IsMarkSurfaceOnFlatPatternTop(SMDef.FlatPattern, DxfExportConfig.MarkSurfaceLayerName) Then
                         Dim AltFace As Inventor.Face = If(BestMarkFace Is FaceA, FaceB, FaceA)
                         If AltFace IsNot Nothing Then
@@ -401,7 +560,6 @@ Sub OrientFlatPatternForLaserExport(PartDoc As Inventor.PartDocument, AllowClose
                     ChangedFlatPattern = True
                 End If
             Else
-                ' Prefer majority BEND DOWN (or BEND UP if configured)
                 Dim PrimaryCandidate As Inventor.Face = If(FaceA IsNot Nothing, FaceA, FaceB)
                 Dim SecondaryCandidate As Inventor.Face = If(FaceA IsNot Nothing, FaceB, Nothing)
 
@@ -469,7 +627,6 @@ Function SelectBestFaceForMarkSurface(SMDef As Inventor.SheetMetalComponentDefin
     If FaceA Is Nothing Then Return FaceB
     If FaceB Is Nothing Then Return FaceA
 
-    ' Score faces by whether sketches with IV_MARK_SURFACE sit on or near their planar side
     Dim ScoreA As Integer = ScoreFaceForMarkSketches(SMDef, FaceA)
     Dim ScoreB As Integer = ScoreFaceForMarkSketches(SMDef, FaceB)
     Return If(ScoreA >= ScoreB, FaceA, FaceB)
@@ -611,7 +768,6 @@ Sub PostProcessLaserDxf(DxfPath As String)
             Next
         End If
 
-        ' 1. Remove entities belonging to stripped layers in ENTITIES section
         Dim FilteredLines As New System.Collections.Generic.List(Of String)(Lines.Length)
         Dim InEntities As Boolean = False
         Dim i As Integer = 0
@@ -631,7 +787,6 @@ Sub PostProcessLaserDxf(DxfPath As String)
             End If
 
             If InEntities AndAlso CodeStr = "0" AndAlso Not String.Equals(ValStr.Trim(), "ENDSEC", StringComparison.OrdinalIgnoreCase) Then
-                ' Read complete DXF entity group starting at group code 0
                 Dim EntEndIdx As Integer = i + 2
                 Dim EntLayer As String = ""
                 While (EntEndIdx + 1) < Lines.Length
@@ -652,14 +807,12 @@ Sub PostProcessLaserDxf(DxfPath As String)
             i += 1
         End While
 
-        ' 2. Set IV_MARK_SURFACE layer color to RGB (255, 255, 0) [ACI 2 = Yellow, 24-bit TrueColor = 16776960]
         If DxfExportConfig.ForceMarkLayerRgbYellow AndAlso Not String.IsNullOrWhiteSpace(DxfExportConfig.MarkSurfaceLayerName) Then
             Dim TargetLayer As String = DxfExportConfig.MarkSurfaceLayerName.Trim()
-            Dim TrueColorYellow As Integer = (255 * 65536) + (255 * 256) + 0 ' 16776960
+            Dim TrueColorYellow As Integer = (255 * 65536) + (255 * 256) + 0
 
             For idx As Integer = 0 To FilteredLines.Count - 2
                 If FilteredLines(idx).Trim() = "2" AndAlso String.Equals(FilteredLines(idx + 1).Trim(), TargetLayer, StringComparison.OrdinalIgnoreCase) Then
-                    ' Look nearby inside this LAYER table entry for group code 62 (color) or 420 (true color)
                     Dim Has420 As Boolean = False
                     Dim ScanLimit As Integer = Math.Min(FilteredLines.Count - 2, idx + 20)
                     For j As Integer = idx + 2 To ScanLimit Step 2
