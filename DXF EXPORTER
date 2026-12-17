@@ -1,10 +1,11 @@
 Option Explicit On
+
 AddReference "System.Windows.Forms"
 
 ' ============================================================
 ' ONE-CLICK BATCH DXF FLAT PATTERN EXPORTER (Part + Batch Assembly)
 '
-' V0.3.2
+' V0.3.3
 '
 ' Exports clean flat-pattern DXFs + combined assembly job-sheet CSV:
 '   - Auto-detects active Sheet Metal Part (.ipt) or Assembly (.iam)
@@ -16,8 +17,8 @@ AddReference "System.Windows.Forms"
 '     own layer with RGB (255,255,0), hides bend/tangent/center layers, and
 '     strips bend/center-dot entities from the DXF file
 '   - Writes a single combined headerless .csv per assembly into "DXF Files"
-'     with Column A pointing to the exported .dxf path, Column D as "mm",
-'     Column E as numeric mm thickness, and leading "1:" prefixes stripped
+'     with Column A pointing to the exported .dxf path, Column D as numeric
+'     mm thickness, Column E as "mm", and leading "1:" prefixes stripped
 '     before material code resolution
 ' ============================================================
 
@@ -58,7 +59,7 @@ Public Class DxfExportConfig
     ' --- Job Sheet CSV Export Settings (Combined Assembly CSV, No Headers) ---
     Public Shared ExportCombinedAssemblyCsv As Boolean = True
     Public Shared IncludeCsvHeaderRow As Boolean = False                ' False = no column titles in generated CSVs
-    Public Shared UnitColumnLabel As String = "mm"                      ' Column D value
+    Public Shared UnitColumnLabel As String = "mm"                      ' Column E value
     Public Shared DefaultTooling As String = "7.5/N2/Standard"
     Public Shared TitaniumTooling As String = "7.5/ARGON/Standard"
 
@@ -314,8 +315,8 @@ End Sub
 '   A: Exported DXF full file path (with name and .dxf extension)
 '   B: Quantity of that part in the assembly
 '   C: Material code (mapped from CAD material name, stripping "1:" prefix)
-'   D: Unit label ("mm")
-'   E: Material thickness measurement value (always in mm)
+'   D: Material thickness measurement value (always in mm)
+'   E: Unit label ("mm")
 '   F: Tooling ("7.5/ARGON/Standard" for titanium, else "7.5/N2/Standard")
 ' ============================================================
 Function ExportCombinedJobSheetCsv( _
@@ -325,11 +326,11 @@ Function ExportCombinedJobSheetCsv( _
 
     If PartEntries Is Nothing OrElse PartEntries.Count = 0 Then Return ""
 
-    Dim CsvPath As String = System.IO.Path.Combine(OutputFolder, BaseFileName & "_JobSheet.csv")
+    Dim CsvPath As String = System.IO.Path.Combine(OutputFolder, BaseFileName & "_CSV_JobSheet.csv")
     Dim Sb As New System.Text.StringBuilder()
 
     If DxfExportConfig.IncludeCsvHeaderRow Then
-        Sb.AppendLine("DXF File Path,Quantity,Material Code,Sheet Metal Thickness,Thickness (mm),Tooling")
+        Sb.AppendLine("DXF File Path,Quantity,Material Code,Thickness (mm),Unit,Tooling")
     End If
 
     For Each Row In PartEntries
@@ -345,8 +346,8 @@ Function ExportCombinedJobSheetCsv( _
             CsvEscape(Row.DxfPath), _
             Row.Quantity.ToString(System.Globalization.CultureInfo.InvariantCulture), _
             CsvEscape(MatCode), _
-            CsvEscape(UnitStr), _
             CsvEscape(ThickNumStr), _
+            CsvEscape(UnitStr), _
             CsvEscape(ToolingStr) _
         }))
     Next
